@@ -44,6 +44,12 @@ public class NegativeTimer extends Timer implements PacketReceiveListener, PostP
     }
 
     @Override
+    protected long getNanosPerTick() {
+        // The longest tick it could have been, this one flags a client that is too slow
+        return player.tickingState.getMaxNanosPerTick();
+    }
+
+    @Override
     public void doCheck(final PacketReceiveEvent event) {
         // We don't know if the player is ticking stable, therefore we must wait until prediction
         // determines this.  Do nothing here!
