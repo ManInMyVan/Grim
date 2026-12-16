@@ -35,6 +35,23 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
 
     @Override
     public void onPreViaPacketSend(@NotNull PacketSendEvent event) {
+        // A respawn gives the client a new level, and with it a new TickRateManager: the normal rate, not frozen, no
+        // steps. The server sends its state again right behind it, the rate and the frozen flag in one packet
+        if (event.getPacketType() == PacketType.Play.Server.RESPAWN) {
+            ClientTickingState state = new ClientTickingState(DEFAULT_NANOS_PER_TICK, false);
+            ClientStep step = new ClientStep(0);
+            player.addRealTimeTaskNow(() -> {
+                possibleTickingStates.add(state);
+                possibleSteps.add(step);
+                updateLimits();
+            });
+            player.addRealTimeTaskNext(() -> {
+                state.receivedTick = tick;
+                step.receivedTick = tick;
+            });
+            return;
+        }
+
         if (event.getPacketType() == PacketType.Play.Server.TICKING_STEP) {
             ClientStep step = new ClientStep(new WrapperPlayServerTickingStep(event).getTickSteps());
             player.addRealTimeTaskNow(() -> {
