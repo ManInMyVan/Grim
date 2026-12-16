@@ -27,7 +27,7 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
 
     public CompensatedTickingState(@NotNull GrimPlayer player) {
         super(player);
-        possibleTickingStates.add(new ClientTickingState(DEFAULT_NANOS_PER_TICK));
+        possibleTickingStates.add(new ClientTickingState(DEFAULT_NANOS_PER_TICK, false));
     }
 
     @Override
@@ -36,9 +36,8 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
 
         WrapperPlayServerTickingState packet = new WrapperPlayServerTickingState(event);
 
-        // A frozen client ticks at the normal rate, see Minecraft#getTickTargetMillis
-        float tickRate = packet.isFrozen() ? 20f : GrimMath.clamp(packet.getTickRate(), 1f, 20f);
-        ClientTickingState state = new ClientTickingState((long) (NANOS_PER_SECOND / tickRate));
+        float tickRate = GrimMath.clamp(packet.getTickRate(), 1f, 20f);
+        ClientTickingState state = new ClientTickingState((long) (NANOS_PER_SECOND / tickRate), packet.isFrozen());
         player.addRealTimeTaskNow(() -> {
             possibleTickingStates.add(state);
             updateLimits();
@@ -77,22 +76,37 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
         }
     }
 
+    // The client takes a state's rate on its next frame and its frozen flag one tick later (TickRateManager#tick), so
+    // until that tick it waits for the new rate under the old flag: every rate goes with its own flag and with the
+    // flag of every state before it. A frozen client ticks at the normal rate, see Minecraft#getTickTargetMillis
     private void updateLimits() {
         minNanosPerTick = Long.MAX_VALUE;
         maxNanosPerTick = Long.MIN_VALUE;
+        boolean frozen = false, running = false;
         for (ClientTickingState state : possibleTickingStates) {
-            minNanosPerTick = Math.min(minNanosPerTick, state.nanosPerTick);
-            maxNanosPerTick = Math.max(maxNanosPerTick, state.nanosPerTick);
+            frozen |= state.frozen;
+            running |= !state.frozen;
+            if (frozen) {
+                minNanosPerTick = Math.min(minNanosPerTick, DEFAULT_NANOS_PER_TICK);
+                maxNanosPerTick = Math.max(maxNanosPerTick, DEFAULT_NANOS_PER_TICK);
+            }
+            if (running) {
+                minNanosPerTick = Math.min(minNanosPerTick, state.nanosPerTick);
+                maxNanosPerTick = Math.max(maxNanosPerTick, state.nanosPerTick);
+            }
         }
     }
 
     private static final class ClientTickingState {
+        // What its rate asks for while the client isn't frozen
         private final long nanosPerTick;
+        private final boolean frozen;
         // The tick the client surely had it by, MAX_VALUE until it answers the transaction after it
         private int receivedTick = Integer.MAX_VALUE;
 
-        private ClientTickingState(long nanosPerTick) {
+        private ClientTickingState(long nanosPerTick, boolean frozen) {
             this.nanosPerTick = nanosPerTick;
+            this.frozen = frozen;
         }
     }
 }
