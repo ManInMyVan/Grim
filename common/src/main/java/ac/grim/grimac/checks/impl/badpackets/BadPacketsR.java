@@ -18,6 +18,8 @@ public class BadPacketsR extends Check implements PacketReceiveListener {
     private long clock = 0;
     private long lastTransTime;
     private int oldTransId = 0;
+    // The longest tick the client could have had since the last check
+    private long maxNanosPerTick;
 
     public BadPacketsR(final GrimPlayer player) {
         super(player);
@@ -28,7 +30,10 @@ public class BadPacketsR extends Check implements PacketReceiveListener {
         if (isTransaction(event.getPacketType()) && player.packetStateData.lastTransactionPacketWasValid) {
             long ms = (player.getPlayerClockAtLeast() - clock) / 1000000L;
             long diff = (System.currentTimeMillis() - lastTransTime);
-            if (diff > 2000 && ms > 2000) {
+            // The client sends its position every 20 ticks at least, so give it 40: 2 seconds at the normal tick rate
+            maxNanosPerTick = Math.max(maxNanosPerTick, player.tickingState.getMaxNanosPerTick());
+            long limit = 40 * maxNanosPerTick / 1000000L;
+            if (diff > limit && ms > limit) {
                 if (positions == 0 && clock != 0 && player.cameraEntity.isSelf() && !player.compensatedEntities.self.isDead) {
                     flag(V.write(verbose()).ulong(ms).ulong(diff).uint(positions));
                 } else {
@@ -37,6 +42,7 @@ public class BadPacketsR extends Check implements PacketReceiveListener {
                 player.compensatedEntities.entitiesRemovedThisTick.clear();
                 player.compensatedWorld.removeInvalidPistonLikeStuff(oldTransId);
                 positions = 0;
+                maxNanosPerTick = 0;
                 clock = player.getPlayerClockAtLeast();
                 lastTransTime = System.currentTimeMillis();
                 oldTransId = player.lastTransactionSent.get();
