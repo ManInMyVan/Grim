@@ -9,6 +9,7 @@ import com.github.retrooper.packetevents.event.PacketReceiveEvent;
 import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerTickingState;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerTickingStep;
 import org.jetbrains.annotations.NotNull;
 
 import java.util.ArrayList;
@@ -20,6 +21,8 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
 
     // Every state the client could be on, oldest first
     private final ArrayList<ClientTickingState> possibleTickingStates = new ArrayList<>();
+    // Every /tick step the client could still be running, oldest first
+    private final ArrayList<ClientStep> possibleSteps = new ArrayList<>();
 
     private int tick;
     private long minNanosPerTick = DEFAULT_NANOS_PER_TICK;
@@ -32,6 +35,16 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
 
     @Override
     public void onPreViaPacketSend(@NotNull PacketSendEvent event) {
+        if (event.getPacketType() == PacketType.Play.Server.TICKING_STEP) {
+            ClientStep step = new ClientStep(new WrapperPlayServerTickingStep(event).getTickSteps());
+            player.addRealTimeTaskNow(() -> {
+                possibleSteps.add(step);
+                updateLimits();
+            });
+            player.addRealTimeTaskNext(() -> step.receivedTick = tick);
+            return;
+        }
+
         if (event.getPacketType() != PacketType.Play.Server.TICKING_STATE) return;
 
         WrapperPlayServerTickingState packet = new WrapperPlayServerTickingState(event);
@@ -51,8 +64,10 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
             // The tick after the client got a state still waited for the old one. A client that is behind runs up to 10
             // of those at once, but it doesn't answer a transaction in between
             dropBefore(tick - 1);
+            dropStepsBefore(tick - 1);
         } else if (isTickPacket(event.getPacketType())) {
             tick++;
+            if (!possibleSteps.isEmpty()) updateLimits();
         }
     }
 
@@ -76,13 +91,37 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
         }
     }
 
+    // A newer step replaces the client's count, and the last one is over once its ticks have run
+    private void dropStepsBefore(int wantedTick) {
+        if (possibleSteps.isEmpty()) return;
+
+        int current = 0;
+        for (int i = 1; i < possibleSteps.size() && possibleSteps.get(i).receivedTick <= wantedTick; i++) {
+            current = i;
+        }
+
+        possibleSteps.subList(0, current).clear();
+        if (possibleSteps.size() == 1 && !possibleSteps.get(0).couldRun(tick)) {
+            possibleSteps.clear();
+        }
+        updateLimits();
+    }
+
+    private boolean couldStep() {
+        for (ClientStep step : possibleSteps) {
+            if (step.couldRun(tick)) return true;
+        }
+        return false;
+    }
+
     // The client takes a state's rate on its next frame and its frozen flag one tick later (TickRateManager#tick), so
     // until that tick it waits for the new rate under the old flag: every rate goes with its own flag and with the
-    // flag of every state before it. A frozen client ticks at the normal rate, see Minecraft#getTickTargetMillis
+    // flag of every state before it. A frozen client ticks at the normal rate, see Minecraft#getTickTargetMillis,
+    // except for the ticks of a /tick step, which it runs at its rate
     private void updateLimits() {
         minNanosPerTick = Long.MAX_VALUE;
         maxNanosPerTick = Long.MIN_VALUE;
-        boolean frozen = false, running = false;
+        boolean frozen = false, running = couldStep();
         for (ClientTickingState state : possibleTickingStates) {
             frozen |= state.frozen;
             running |= !state.frozen;
@@ -94,6 +133,21 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
                 minNanosPerTick = Math.min(minNanosPerTick, state.nanosPerTick);
                 maxNanosPerTick = Math.max(maxNanosPerTick, state.nanosPerTick);
             }
+        }
+    }
+
+    private static final class ClientStep {
+        private final int steps;
+        // The tick the client surely had it by, MAX_VALUE until it answers the transaction after it
+        private int receivedTick = Integer.MAX_VALUE;
+
+        private ClientStep(int steps) {
+            this.steps = steps;
+        }
+
+        // TickRateManager#tick counts one down a tick, and the tick after the last still waited for the rate
+        private boolean couldRun(int tick) {
+            return steps > 0 && (receivedTick == Integer.MAX_VALUE || tick <= receivedTick + steps + 1);
         }
     }
 
