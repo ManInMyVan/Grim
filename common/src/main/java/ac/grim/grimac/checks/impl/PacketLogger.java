@@ -2,7 +2,8 @@ package ac.grim.grimac.checks.impl;
 
 import ac.grim.grimac.GrimAPI;
 import ac.grim.grimac.checks.Check;
-import ac.grim.grimac.checks.type.PacketCheck;
+import ac.grim.grimac.checks.type.PreViaPacketReceiveListener;
+import ac.grim.grimac.checks.type.PreViaPacketSendListener;
 import ac.grim.grimac.player.GrimPlayer;
 import ac.grim.grimac.utils.anticheat.MessageUtil;
 import com.github.retrooper.packetevents.event.PacketReceiveEvent;
@@ -29,7 +30,7 @@ import java.util.*;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 
-public class PacketLogger extends Check implements PacketCheck {
+public class PacketLogger extends Check implements PreViaPacketReceiveListener, PreViaPacketSendListener {
     private static final Map<PacketTypeCommon, PacketWriter<PacketReceiveEvent>> vals_c = new HashMap<>();
     private static final Map<PacketTypeCommon, PacketWriter<PacketSendEvent>> vals_s = new HashMap<>();
     private static final boolean LOG_SENT = false;
@@ -43,14 +44,14 @@ public class PacketLogger extends Check implements PacketCheck {
     }
 
     @Override
-    public void onPacketReceive(PacketReceiveEvent event) {
+    public void onPreViaPacketReceive(@NotNull PacketReceiveEvent event) {
         if (LOG_RECEIVED) {
             log(event, vals_c.get(event.getPacketType()), new StringBuilder("(Receive) "));
         }
     }
 
     @Override
-    public void onPacketSend(PacketSendEvent event) {
+    public void onPreViaPacketSend(@NotNull PacketSendEvent event) {
         if (LOG_SENT) {
             log(event, vals_s.get(event.getPacketType()), new StringBuilder("(Send) "));
         }
