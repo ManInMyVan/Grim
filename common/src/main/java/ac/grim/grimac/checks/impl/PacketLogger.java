@@ -10,6 +10,7 @@ import com.github.retrooper.packetevents.event.PacketReceiveEvent;
 import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.event.ProtocolPacketEvent;
 import com.github.retrooper.packetevents.manager.server.ServerVersion;
+import com.github.retrooper.packetevents.protocol.ConnectionState;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.protocol.packettype.PacketTypeCommon;
 import com.github.retrooper.packetevents.protocol.packettype.ServerBoundPacket;
@@ -50,6 +51,7 @@ public class PacketLogger extends GrimProcessor implements PreViaPacketReceiveLi
 
     @Override
     public void onPreViaPacketReceive(@NotNull PacketReceiveEvent event) {
+        if (event.getConnectionState() != ConnectionState.PLAY) return;
         if (LOG_RECEIVED && !excludedPackets.contains(event.getPacketType())) {
             log(event, vals_c.computeIfAbsent(event.getPacketType(), PacketLogger::fields), new StringBuilder("(Receive) "));
         }
@@ -57,6 +59,7 @@ public class PacketLogger extends GrimProcessor implements PreViaPacketReceiveLi
 
     @Override
     public void onPreViaPacketSend(@NotNull PacketSendEvent event) {
+        if (event.getConnectionState() != ConnectionState.PLAY) return;
         if (LOG_SENT && !excludedPackets.contains(event.getPacketType())) {
             log(event, vals_s.computeIfAbsent(event.getPacketType(), PacketLogger::fields), new StringBuilder("(Send) "));
         }
@@ -221,6 +224,7 @@ public class PacketLogger extends GrimProcessor implements PreViaPacketReceiveLi
             excludedPackets.add(PacketType.Play.Server.SERVER_LINKS);
             excludedPackets.add(PacketType.Play.Server.SERVER_DATA);
             excludedPackets.add(PacketType.Play.Server.UPDATE_ENTITY_NBT);
+            excludedPackets.add(PacketType.Play.Client.DEBUG_PING);
         }
 
         vals_c.put(PacketType.Play.Client.INTERACT_ENTITY, (event, fields) -> {
