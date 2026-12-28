@@ -1,7 +1,7 @@
 package ac.grim.grimac.checks.impl;
 
 import ac.grim.grimac.GrimAPI;
-import ac.grim.grimac.checks.Check;
+import ac.grim.grimac.checks.GrimProcessor;
 import ac.grim.grimac.checks.type.PreViaPacketReceiveListener;
 import ac.grim.grimac.checks.type.PreViaPacketSendListener;
 import ac.grim.grimac.player.GrimPlayer;
@@ -33,7 +33,7 @@ import java.util.*;
 import java.util.function.BiPredicate;
 import java.util.function.Function;
 
-public class PacketLogger extends Check implements PreViaPacketReceiveListener, PreViaPacketSendListener {
+public class PacketLogger extends GrimProcessor implements PreViaPacketReceiveListener, PreViaPacketSendListener {
     private static final IdentityHashMap<PacketTypeCommon, PacketWriter<PacketReceiveEvent>> vals_c = new IdentityHashMap<>();
     private static final IdentityHashMap<PacketTypeCommon, PacketWriter<PacketSendEvent>> vals_s = new IdentityHashMap<>();
     private static final HashSet<PacketTypeCommon> excludedPackets = new HashSet<>();
