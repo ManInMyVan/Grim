@@ -79,6 +79,7 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
             minNanosPerTick = Math.min(minNanosPerTick, nanosPerTick);
             maxNanosPerTick = Math.max(maxNanosPerTick, nanosPerTick);
             receivedNewTickingStateThisTick = true;
+            updateFrozenCache();
         });
     }
 
@@ -128,7 +129,8 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
         couldBeFrozen = false;
 
         for (ClientTickingState tickingState : possibleTickingStates) {
-            if (tickingState.tick() == this.tick) continue;
+            // Without tick ends a still client only sends something every 20 ticks, it can be unfrozen long before we see a tick
+            if (tickingState.tick() == this.tick && tickingState.frozen()) continue;
             if (tickingState.frozen()) {
                 couldBeFrozen = true;
             } else {
