@@ -11,6 +11,7 @@ import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBundle;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerTickingState;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerTickingStep;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Range;
 
@@ -36,6 +37,9 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
     private boolean couldBeFrozen;
     private boolean mustBeFrozen;
 
+    // a frozen client runs the ticks of a /tick step at its tick rate
+    private int lastPossibleStepTick = Integer.MIN_VALUE;
+
     private boolean receivedNewTickingStateThisTick;
 
     public CompensatedTickingState(@NotNull GrimPlayer player) {
@@ -46,6 +50,18 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
 
     @Override
     public void onPreViaPacketSend(@NotNull PacketSendEvent event) {
+        if (event.getPacketType() == PacketType.Play.Server.TICKING_STEP) {
+            int steps = new WrapperPlayServerTickingStep(event).getTickSteps();
+            if (steps <= 0) return;
+
+            sendBundledTransaction(event);
+
+            // The frame after the last step still waits for the tick rate and can run up to 10 ticks,
+            // and the one after those can be a mix of both.
+            player.addRealTimeTaskNow(() -> lastPossibleStepTick = Math.max(lastPossibleStepTick, this.tick + steps + 11));
+            return;
+        }
+
         if (event.getPacketType() != PacketType.Play.Server.TICKING_STATE) return;
 
         WrapperPlayServerTickingState packet = new WrapperPlayServerTickingState(event);
@@ -54,13 +70,7 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
         int nanosPerTick = (int) (NANOS_PER_SECOND / tickRate);
         boolean frozen = packet.isFrozen();
 
-        // This packet was added after bundle packets, so this is always safe.
-        if (!player.packetStateData.sendingBundlePacket) {
-            ConnectionUtils.sendPacketPreVia(player, new WrapperPlayServerBundle());
-            event.getTasksAfterSend().add(() -> ConnectionUtils.sendPacketPreVia(player, new WrapperPlayServerBundle()));
-        }
-
-        player.sendTransaction();
+        sendBundledTransaction(event);
 
         player.addRealTimeTaskNow(() -> {
             possibleTickingStates.removeIf(tickingState -> tickingState.tick == this.tick);
@@ -70,6 +80,16 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
             maxNanosPerTick = Math.max(maxNanosPerTick, nanosPerTick);
             receivedNewTickingStateThisTick = true;
         });
+    }
+
+    private void sendBundledTransaction(@NotNull PacketSendEvent event) {
+        // These packets were added after bundle packets, so this is always safe.
+        if (!player.packetStateData.sendingBundlePacket) {
+            ConnectionUtils.sendPacketPreVia(player, new WrapperPlayServerBundle());
+            event.getTasksAfterSend().add(() -> ConnectionUtils.sendPacketPreVia(player, new WrapperPlayServerBundle()));
+        }
+
+        player.sendTransaction();
     }
 
     @Override
@@ -134,7 +154,7 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
     }
 
     public @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int getMaxNanosPerTick() {
-        if (mustBeFrozen()) {
+        if (mustBeFrozen() && this.tick > lastPossibleStepTick) {
             return DEFAULT_NANOS_PER_TICK;
         }
 
