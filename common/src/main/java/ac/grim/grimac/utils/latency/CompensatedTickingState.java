@@ -23,11 +23,12 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
     private static final double NANOS_PER_SECOND = 1_000_000_000L;
     private static final ClientTickingState DEFAULT_TICKING_STATE = new ClientTickingState(DEFAULT_NANOS_PER_TICK, false, Integer.MIN_VALUE);
 
-    private final ArrayList<ClientTickingState> possibleTickingStates = new ArrayList<>(11);
+    private final ArrayList<ClientTickingState> possibleTickingStates = new ArrayList<>(13);
 
     // use MIN_VALUE to give more time before overflow
-    // +20 on this.tick is arbitrary, it's set to more than 10 to prevent underflow (and some more, just to be safe)
+    // +20 on this.tick is arbitrary, it's set to more than 12 to prevent underflow (and some more, just to be safe)
     private int tick = Integer.MIN_VALUE + 20;
+    private int lastTransactionTick = this.tick; // the value of this.tick when they first answered a transaction since their last tick
     private int lastDroppedTick = Integer.MIN_VALUE; // should be at most the value of this.tick
     private @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int minNanosPerTick = DEFAULT_NANOS_PER_TICK;
     private @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int maxNanosPerTick = DEFAULT_NANOS_PER_TICK;
@@ -77,13 +78,20 @@ public class CompensatedTickingState extends GrimProcessor implements PreViaPack
             // If the client answers a transaction, they must be using the newest ticking state...
             // unless they received the newest ticking state in the same frame as this transaction,
             // in which case, they are using the previous one.
-            dropBefore(this.tick - 1);
+            // The tick after that can still be a mix of both, the client keeps what
+            // it already waited for it when the tick rate changes. So wait for that one too.
+            if (this.tick != lastTransactionTick) {
+                dropBefore(lastTransactionTick - 1);
+                lastTransactionTick = this.tick;
+            }
         } else if (isTickPacket(event.getPacketType())) {
             this.tick++;
             // if the client receives a tick rate change during a lag spike,
             // the client can use the old value for up to 10 ticks. Thanks Mojang.
             // They also cannot answer any transactions during these 10 ticks.
-            dropBefore(this.tick - 10);
+            // The tick after those can be a mix of both as well, and a passenger
+            // still sends their vehicle's movement after this packet.
+            dropBefore(this.tick - 12);
 
             if (receivedNewTickingStateThisTick) {
                 receivedNewTickingStateThisTick = false;
