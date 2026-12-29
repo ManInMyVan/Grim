@@ -4,180 +4,173 @@ import ac.grim.grimac.checks.GrimProcessor;
 import ac.grim.grimac.checks.type.PacketReceiveListener;
 import ac.grim.grimac.checks.type.PreViaPacketSendListener;
 import ac.grim.grimac.player.GrimPlayer;
+import ac.grim.grimac.utils.connection.ConnectionUtils;
 import ac.grim.grimac.utils.math.GrimMath;
 import com.github.retrooper.packetevents.event.PacketReceiveEvent;
 import com.github.retrooper.packetevents.event.PacketSendEvent;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerBundle;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerTickingState;
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerTickingStep;
 import org.jetbrains.annotations.NotNull;
+import org.jetbrains.annotations.Range;
 
 import java.util.ArrayList;
 
 // see https://github.com/GrimAnticheat/Grim/issues/2609
 public class CompensatedTickingState extends GrimProcessor implements PreViaPacketSendListener, PacketReceiveListener {
-    private static final long DEFAULT_NANOS_PER_TICK = 50_000_000L;
+    private static final int DEFAULT_NANOS_PER_TICK = 50_000_000; // at tick rate 20
+    private static final int MAX_NANOS_PER_TICK = 1_000_000_000; // at tick rate 1
     private static final double NANOS_PER_SECOND = 1_000_000_000L;
+    private static final ClientTickingState DEFAULT_TICKING_STATE = new ClientTickingState(DEFAULT_NANOS_PER_TICK, false, Integer.MIN_VALUE);
 
-    // Every state the client could be on, oldest first
-    private final ArrayList<ClientTickingState> possibleTickingStates = new ArrayList<>();
-    // Every /tick step the client could still be running, oldest first
-    private final ArrayList<ClientStep> possibleSteps = new ArrayList<>();
+    private final ArrayList<ClientTickingState> possibleTickingStates = new ArrayList<>(11);
 
-    private int tick;
-    private long minNanosPerTick = DEFAULT_NANOS_PER_TICK;
-    private long maxNanosPerTick = DEFAULT_NANOS_PER_TICK;
+    // use MIN_VALUE to give more time before overflow
+    // +20 on this.tick is arbitrary, it's set to more than 10 to prevent underflow (and some more, just to be safe)
+    private int tick = Integer.MIN_VALUE + 20;
+    private int lastDroppedTick = Integer.MIN_VALUE; // should be at most the value of this.tick
+    private @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int minNanosPerTick = DEFAULT_NANOS_PER_TICK;
+    private @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int maxNanosPerTick = DEFAULT_NANOS_PER_TICK;
+
+    private boolean couldBeFrozen;
+    private boolean mustBeFrozen;
+
+    private boolean receivedNewTickingStateThisTick;
 
     public CompensatedTickingState(@NotNull GrimPlayer player) {
         super(player);
-        possibleTickingStates.add(new ClientTickingState(DEFAULT_NANOS_PER_TICK, false));
+        // use a constant to save memory for players that never get a custom ticking state
+        possibleTickingStates.add(DEFAULT_TICKING_STATE);
     }
 
     @Override
     public void onPreViaPacketSend(@NotNull PacketSendEvent event) {
-        // A respawn gives the client a new level, and with it a new TickRateManager: the normal rate, not frozen, no
-        // steps. The server sends its state again right behind it, the rate and the frozen flag in one packet
-        if (event.getPacketType() == PacketType.Play.Server.RESPAWN) {
-            ClientTickingState state = new ClientTickingState(DEFAULT_NANOS_PER_TICK, false);
-            ClientStep step = new ClientStep(0);
-            player.addRealTimeTaskNow(() -> {
-                possibleTickingStates.add(state);
-                possibleSteps.add(step);
-                updateLimits();
-            });
-            player.addRealTimeTaskNext(() -> {
-                state.receivedTick = tick;
-                step.receivedTick = tick;
-            });
-            return;
-        }
-
-        if (event.getPacketType() == PacketType.Play.Server.TICKING_STEP) {
-            ClientStep step = new ClientStep(new WrapperPlayServerTickingStep(event).getTickSteps());
-            player.addRealTimeTaskNow(() -> {
-                possibleSteps.add(step);
-                updateLimits();
-            });
-            player.addRealTimeTaskNext(() -> step.receivedTick = tick);
-            return;
-        }
-
         if (event.getPacketType() != PacketType.Play.Server.TICKING_STATE) return;
 
         WrapperPlayServerTickingState packet = new WrapperPlayServerTickingState(event);
 
         float tickRate = GrimMath.clamp(packet.getTickRate(), 1f, 20f);
-        ClientTickingState state = new ClientTickingState((long) (NANOS_PER_SECOND / tickRate), packet.isFrozen());
+        int nanosPerTick = (int) (NANOS_PER_SECOND / tickRate);
+        boolean frozen = packet.isFrozen();
+
+        // This packet was added after bundle packets, so this is always safe.
+        if (!player.packetStateData.sendingBundlePacket) {
+            ConnectionUtils.sendPacketPreVia(player, new WrapperPlayServerBundle());
+            event.getTasksAfterSend().add(() -> ConnectionUtils.sendPacketPreVia(player, new WrapperPlayServerBundle()));
+        }
+
+        player.sendTransaction();
+
         player.addRealTimeTaskNow(() -> {
-            possibleTickingStates.add(state);
-            updateLimits();
+            possibleTickingStates.removeIf(tickingState -> tickingState.tick == this.tick);
+            possibleTickingStates.add(new ClientTickingState(nanosPerTick, frozen, this.tick));
+
+            minNanosPerTick = Math.min(minNanosPerTick, nanosPerTick);
+            maxNanosPerTick = Math.max(maxNanosPerTick, nanosPerTick);
+            receivedNewTickingStateThisTick = true;
         });
-        player.addRealTimeTaskNext(() -> state.receivedTick = tick);
     }
 
     @Override
     public void onPacketReceive(@NotNull PacketReceiveEvent event) {
         if (isTransaction(event.getPacketType())) {
-            // The tick after the client got a state still waited for the old one. A client that is behind runs up to 10
-            // of those at once, but it doesn't answer a transaction in between
-            dropBefore(tick - 1);
-            dropStepsBefore(tick - 1);
+            // If the client answers a transaction, they must be using the newest ticking state...
+            // unless they received the newest ticking state in the same frame as this transaction,
+            // in which case, they are using the previous one.
+            dropBefore(this.tick - 1);
         } else if (isTickPacket(event.getPacketType())) {
-            tick++;
-            if (!possibleSteps.isEmpty()) updateLimits();
+            this.tick++;
+            // if the client receives a tick rate change during a lag spike,
+            // the client can use the old value for up to 10 ticks. Thanks Mojang.
+            // They also cannot answer any transactions during these 10 ticks.
+            dropBefore(this.tick - 10);
+
+            if (receivedNewTickingStateThisTick) {
+                receivedNewTickingStateThisTick = false;
+                updateFrozenCache();
+            }
         }
     }
 
-    public long getMinNanosPerTick() {
+    // The client's frozen state is updated on the tick after it receives the update. (Thanks Mojang!)
+    // Additionally, the client may use the old value for up to 10 ticks
+    // if they received the new ticking state in a lag spike.
+    private void updateFrozenCache() {
+        mustBeFrozen = true;
+        couldBeFrozen = false;
+
+        for (ClientTickingState tickingState : possibleTickingStates) {
+            if (tickingState.tick() == this.tick) continue;
+            if (tickingState.frozen()) {
+                couldBeFrozen = true;
+            } else {
+                mustBeFrozen = false;
+            }
+        }
+    }
+
+    public boolean couldBeFrozen() {
+        return couldBeFrozen;
+    }
+
+    public boolean mustBeFrozen() {
+        return mustBeFrozen;
+    }
+
+    public @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int getMinNanosPerTick() {
+        if (couldBeFrozen()) {
+            return DEFAULT_NANOS_PER_TICK;
+        }
+
         return minNanosPerTick;
     }
 
-    public long getMaxNanosPerTick() {
+    public @Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int getMaxNanosPerTick() {
+        if (mustBeFrozen()) {
+            return DEFAULT_NANOS_PER_TICK;
+        }
+
         return maxNanosPerTick;
     }
 
     private void dropBefore(int wantedTick) {
-        int current = 0;
-        for (int i = 1; i < possibleTickingStates.size() && possibleTickingStates.get(i).receivedTick <= wantedTick; i++) {
-            current = i;
-        }
+        if (possibleTickingStates.size() <= 1
+                || lastDroppedTick >= wantedTick) return;
 
-        if (current > 0) {
-            possibleTickingStates.subList(0, current).clear();
-            updateLimits();
-        }
-    }
+        // ensure the latest ticking state is kept if wantedTick
+        // is higher than any ticking state tick in the list
+        ClientTickingState kept = null;
 
-    // A newer step replaces the client's count, and the last one is over once its ticks have run
-    private void dropStepsBefore(int wantedTick) {
-        if (possibleSteps.isEmpty()) return;
+        for (int i = 0; i < possibleTickingStates.size(); i++) {
+            ClientTickingState tickingState = possibleTickingStates.get(i);
+            int tick = tickingState.tick();
 
-        int current = 0;
-        for (int i = 1; i < possibleSteps.size() && possibleSteps.get(i).receivedTick <= wantedTick; i++) {
-            current = i;
-        }
+            if (tick > wantedTick) break;
 
-        possibleSteps.subList(0, current).clear();
-        if (possibleSteps.size() == 1 && !possibleSteps.get(0).couldRun(tick)) {
-            possibleSteps.clear();
-        }
-        updateLimits();
-    }
-
-    private boolean couldStep() {
-        for (ClientStep step : possibleSteps) {
-            if (step.couldRun(tick)) return true;
-        }
-        return false;
-    }
-
-    // The client takes a state's rate on its next frame and its frozen flag one tick later (TickRateManager#tick), so
-    // until that tick it waits for the new rate under the old flag: every rate goes with its own flag and with the
-    // flag of every state before it. A frozen client ticks at the normal rate, see Minecraft#getTickTargetMillis,
-    // except for the ticks of a /tick step, which it runs at its rate
-    private void updateLimits() {
-        minNanosPerTick = Long.MAX_VALUE;
-        maxNanosPerTick = Long.MIN_VALUE;
-        boolean frozen = false, running = couldStep();
-        for (ClientTickingState state : possibleTickingStates) {
-            frozen |= state.frozen;
-            running |= !state.frozen;
-            if (frozen) {
-                minNanosPerTick = Math.min(minNanosPerTick, DEFAULT_NANOS_PER_TICK);
-                maxNanosPerTick = Math.max(maxNanosPerTick, DEFAULT_NANOS_PER_TICK);
+            if (kept == null) {
+                kept = tickingState;
+                continue;
             }
-            if (running) {
-                minNanosPerTick = Math.min(minNanosPerTick, state.nanosPerTick);
-                maxNanosPerTick = Math.max(maxNanosPerTick, state.nanosPerTick);
+
+            if (kept.tick() < tick) {
+                possibleTickingStates.remove(kept);
+                kept = tickingState;
             }
         }
-    }
 
-    private static final class ClientStep {
-        private final int steps;
-        // The tick the client surely had it by, MAX_VALUE until it answers the transaction after it
-        private int receivedTick = Integer.MAX_VALUE;
-
-        private ClientStep(int steps) {
-            this.steps = steps;
+        minNanosPerTick = Integer.MAX_VALUE;
+        maxNanosPerTick = Integer.MIN_VALUE;
+        for (ClientTickingState tickingState : possibleTickingStates) {
+            minNanosPerTick = Math.min(minNanosPerTick, tickingState.nanosPerTick());
+            maxNanosPerTick = Math.max(maxNanosPerTick, tickingState.nanosPerTick());
         }
 
-        // TickRateManager#tick counts one down a tick, and the tick after the last still waited for the rate
-        private boolean couldRun(int tick) {
-            return steps > 0 && (receivedTick == Integer.MAX_VALUE || tick <= receivedTick + steps + 1);
+        if (couldBeFrozen) {
+            updateFrozenCache();
         }
+
+        lastDroppedTick = wantedTick;
     }
 
-    private static final class ClientTickingState {
-        // What its rate asks for while the client isn't frozen
-        private final long nanosPerTick;
-        private final boolean frozen;
-        // The tick the client surely had it by, MAX_VALUE until it answers the transaction after it
-        private int receivedTick = Integer.MAX_VALUE;
-
-        private ClientTickingState(long nanosPerTick, boolean frozen) {
-            this.nanosPerTick = nanosPerTick;
-            this.frozen = frozen;
-        }
-    }
+    private record ClientTickingState(@Range(from = DEFAULT_NANOS_PER_TICK, to = MAX_NANOS_PER_TICK) int nanosPerTick, boolean frozen, int tick) {}
 }

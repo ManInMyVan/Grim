@@ -71,10 +71,6 @@ public class Timer extends Check implements PrePredictionPacketReceiveListener {
         doCheck(event);
     }
 
-    protected long getNanosPerTick() {
-        return player.tickingState.getMinNanosPerTick();
-    }
-
     public void doCheck(final PacketReceiveEvent event) {
         if (timerBalanceRealTime > System.nanoTime()) {
             if (flag()) {
@@ -94,6 +90,10 @@ public class Timer extends Check implements PrePredictionPacketReceiveListener {
         }
 
         limitFallBehind();
+    }
+
+    protected int getNanosPerTick() {
+        return player.tickingState.getMinNanosPerTick();
     }
 
     protected void limitFallBehind() {
